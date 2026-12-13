@@ -123,6 +123,15 @@ It retries `msb start` internally with backoff under a `flock`, because msb
 aborts with SIGABRT if it races a teardown still in flight. Do not move the
 retry loop into systemd: rapid restarts race each other.
 
+Every child that can outlive the script runs with the lock fd closed, and the
+script releases the lock before it supervises dockerd. A VM that inherits the
+lock fd holds the lock for its lifetime, and every later restart blocks.
+
+Before it starts dockerd, the script deletes `/var/run/docker.pid` and
+`/var/run/docker/containerd/containerd.pid` in the guest. The guest root disk
+keeps them across an unclean host shutdown, and dockerd refuses to start when
+their PIDs belong to other processes after reboot.
+
 ## Resource sizing
 
 `.env` drives `sandbox.sh`. If these drift from the running sandbox, the next
