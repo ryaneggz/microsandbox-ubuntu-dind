@@ -77,7 +77,7 @@ start_with_retry() {
     wait_for_settled || { sleep "$delay"; continue; }
     [ "$(sandbox_status)" = "running" ] && { log "already running"; return 0; }
 
-    out="$("$MSB" start "$SANDBOX" 2>&1)"
+    out="$("$MSB" start "$SANDBOX" 2>&1 9>&-)"
     printf '%s\n' "$out" | tail -2
 
     case "$out" in *"already running"*) log "already running"; return 0 ;; esac
@@ -101,7 +101,7 @@ converge_sandbox() {
     "")      local launcher="./sandbox.sh"
              [ -x "$REPO/$SANDBOX.sh" ] && launcher="./$SANDBOX.sh"
              log "MISSING; recreating via $launcher"
-             ( cd "$REPO" && SANDBOX_NAME="$SANDBOX" "$launcher" ) \
+             ( cd "$REPO" && SANDBOX_NAME="$SANDBOX" "$launcher" ) 9>&- \
                || { log "$launcher failed"; return 1; } ;;
     draining|starting|stopping)
              log "transient state '$st'; waiting to settle"
@@ -113,6 +113,8 @@ converge_sandbox() {
 }
 
 # Serialize: never let two converge runs race msb's lifecycle lock.
+# Every child that can outlive this script gets 9>&-: a VM that inherits the
+# lock fd holds the lock for its lifetime and deadlocks every later restart.
 exec 9>"$LOCK"
 flock 9 || { log "could not acquire lock"; exit 1; }
 
@@ -121,10 +123,12 @@ converge_sandbox || exit 1
 # Per-sandbox converge step: <name>.converge.sh runs after the sandbox is up and
 # before dockerd, for root-disk state a recreate would lose.
 if [ -x "$REPO/$SANDBOX.converge.sh" ]; then
-  SANDBOX_NAME="$SANDBOX" MSB="$MSB" "$REPO/$SANDBOX.converge.sh" \
+  SANDBOX_NAME="$SANDBOX" MSB="$MSB" "$REPO/$SANDBOX.converge.sh" 9>&- \
     || { log "$SANDBOX.converge.sh failed"; exit 1; }
   log "$SANDBOX.converge.sh done"
 fi
+
+exec 9>&-
 
 if dockerd_running; then
   log "dockerd already running; monitoring"
@@ -132,6 +136,12 @@ if dockerd_running; then
   log "dockerd exited; letting systemd restart us"
   exit 1
 fi
+
+# The guest root disk persists across an unclean host shutdown, and so do the
+# pid files. After reboot their PIDs belong to other processes, and dockerd
+# refuses to start. dockerd is known not to be running here.
+"$MSB" exec "$SANDBOX" -- rm -f /var/run/docker.pid /var/run/docker/containerd/containerd.pid \
+  || log "could not clear stale pid files"
 
 log "starting dockerd in guest (foreground, supervised by systemd)"
 exec "$MSB" exec "$SANDBOX" -- dockerd
